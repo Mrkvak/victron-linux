@@ -1,5 +1,5 @@
 from victron_ble_client import ble
-from victron_ble_client.cli import _format_scan_results, _format_settings, _format_status
+from victron_ble_client.cli import _format_samples, _format_scan_results, _format_settings, _format_status
 
 
 def test_format_scan_results_empty():
@@ -55,3 +55,19 @@ def test_format_settings_table_from_legacy_dict():
     assert "15" in output
     assert "A" in output
     assert "0xEDF0" in output
+
+
+def test_format_samples_table():
+    output = _format_samples(
+        [
+            {
+                "timestamp": "2026-07-08T12:00:00+00:00",
+                "panel_power": 20.5,
+                "panel_voltage": 16.2,
+            }
+        ]
+    )
+
+    assert "timestamp" in output
+    assert "panel_power" in output
+    assert "20.5" in output

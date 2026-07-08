@@ -13,6 +13,9 @@ Implemented:
 - Live SmartSolar status over the legacy `306b...` protocol.
 - Charger setting reads over the legacy `306b...` protocol.
 - Charger setting writes over the legacy `306b...` protocol.
+- Basic history counters with CSV export.
+- Live trend sampling with CSV export.
+- APK-derived stored trend metadata and targeted stored trend reads via `stored-trends`.
 - VE.Direct HEX frame encode/decode and a HEX tunnel path for devices that expose the `00001530/1531/1532-1212-efde-1523-785feabcd123` UUID family.
 - Read-before-write, confirmation, write, readback, and mismatch failure for writes.
 
@@ -20,6 +23,9 @@ Known limits:
 
 - Tested on Linux with BlueZ.
 - Tested against one paired SmartSolar/MPPT using the `306b...` GATT protocol.
+- `history` currently reads exposed day counters such as yield today and max power today. It does not yet fetch the full VictronConnect stored history archive.
+- `trends` records live samples taken by this CLI.
+- `stored-trends` uses VictronConnect APK metadata for the proprietary trend VREGs. It reads the device's available trend list, retention intervals, and time references, then can request a selected trend/interval and export decoded samples to CSV.
 - Phoenix Smart Charger support is not implemented yet.
 - Encrypted instant readout is not bypassed or cracked.
 - The provided APK extraction script is for local metadata research; do not redistribute third-party APKs unless you have the right to do so.
@@ -108,6 +114,60 @@ Read charger settings:
 
 ```bash
 .venv/bin/python victron-ble.py read-settings AA:BB:CC:DD:EE:FF
+```
+
+Read history counters:
+
+```bash
+.venv/bin/python victron-ble.py history AA:BB:CC:DD:EE:FF
+```
+
+Export history counters as CSV:
+
+```bash
+.venv/bin/python victron-ble.py history AA:BB:CC:DD:EE:FF --csv history.csv
+```
+
+Record live trend samples:
+
+```bash
+.venv/bin/python victron-ble.py trends AA:BB:CC:DD:EE:FF --samples 60 --interval 10 --csv trends.csv
+```
+
+Choose trend fields:
+
+```bash
+.venv/bin/python victron-ble.py trends AA:BB:CC:DD:EE:FF --fields panel_power,panel_voltage,charger_voltage --csv trends.csv
+```
+
+Read APK-derived stored trend metadata:
+
+```bash
+.venv/bin/python victron-ble.py stored-trends AA:BB:CC:DD:EE:FF
+```
+
+Get diagnostics as JSON:
+
+```bash
+.venv/bin/python victron-ble.py stored-trends AA:BB:CC:DD:EE:FF --json
+```
+
+Request one stored trend interval after metadata shows a valid trend:
+
+```bash
+.venv/bin/python victron-ble.py stored-trends AA:BB:CC:DD:EE:FF --trend 0 --interval 0 --csv stored-trend.csv
+```
+
+Request more APK-style stored trend pages, for example solar power at the longest retention tier:
+
+```bash
+.venv/bin/python victron-ble.py stored-trends AA:BB:CC:DD:EE:FF --trend 2 --interval 3 --pages 20 --csv solar-power.csv
+```
+
+If a page occasionally times out over BLE, raise the per-page wait:
+
+```bash
+.venv/bin/python victron-ble.py stored-trends AA:BB:CC:DD:EE:FF --trend 2 --interval 3 --pages 20 --page-timeout 3 --csv solar-power.csv
 ```
 
 Write a setting:

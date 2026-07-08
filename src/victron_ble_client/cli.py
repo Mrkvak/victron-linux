@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import json
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import NoReturn
 
 from . import ble
 from .codec import decode_value, encode_value
 from .legacy_smartsolar import SERVICE_UUID as LEGACY_SMARTSOLAR_SERVICE_UUID
 from .legacy_smartsolar import LegacySmartSolarClient
+from .legacy_smartsolar import decode_trend_samples
 from .products import by_name_or_id, load_registers
 from .state import DeviceRecord, DeviceStore
 from .vedirect_hex import HexSession
@@ -160,6 +164,51 @@ def _format_settings(output: list[dict[str, object]] | dict[str, dict[str, objec
     return _format_rows(rows, "No settings received.")
 
 
+def _format_samples(samples: list[dict[str, object]]) -> str:
+    if not samples:
+        return "No trend samples received."
+    keys = ["timestamp"]
+    for sample in samples:
+        for key in sample:
+            if key not in keys:
+                keys.append(key)
+    rows = [{key: sample.get(key, "") for key in keys} for sample in samples]
+    columns = [(key, key) for key in keys]
+    widths = {
+        key: max(len(label), *(len(str(row[key])) for row in rows))
+        for label, key in columns
+    }
+    lines = [
+        "  ".join(label.ljust(widths[key]) for label, key in columns),
+        "  ".join("-" * widths[key] for _label, key in columns),
+    ]
+    for row in rows:
+        lines.append("  ".join(str(row[key]).ljust(widths[key]) for _label, key in columns))
+    return "\n".join(lines)
+
+
+def _format_stored_trends(metadata: dict[str, object]) -> str:
+    trends = metadata.get("trends") or []
+    if not isinstance(trends, list) or not trends:
+        return "No stored trend metadata received."
+    rows = []
+    for trend in trends:
+        if not isinstance(trend, dict):
+            continue
+        for interval in trend.get("intervals") or []:
+            rows.append(
+                {
+                    "name": trend.get("name") or "",
+                    "value": f"{interval.get('samples')} samples",
+                    "unit": f"{interval.get('interval_seconds')}s",
+                    "register": trend.get("vreg") or "",
+                    "raw": "",
+                    "notes": f"trend {trend.get('index')}, interval {interval.get('index')}, time_ref {interval.get('time_ref')}",
+                }
+            )
+    return _format_rows(rows, "No stored trend metadata received.")
+
+
 def _format_write_summary(summary: dict[str, object]) -> str:
     rows = [
         {
@@ -185,6 +234,44 @@ def _format_write_summary(summary: dict[str, object]) -> str:
 def _die(message: str) -> NoReturn:
     print(f"error: {message}", file=sys.stderr)
     raise SystemExit(2)
+
+
+def _write_dict_csv(path: str, rows: list[dict[str, object]]) -> None:
+    if not rows:
+        Path(path).write_text("")
+        return
+    fieldnames: list[str] = []
+    for row in rows:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
+    with Path(path).open("w", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _value_rows(values: dict[str, dict[str, object]]) -> list[dict[str, object]]:
+    rows = []
+    for name, item in values.items():
+        rows.append(
+            {
+                "name": name,
+                "value": item.get("decoded"),
+                "unit": item.get("unit"),
+                "register": item.get("register"),
+                "raw": item.get("raw"),
+            }
+        )
+    return rows
+
+
+def _flatten_status(timestamp: str, values: dict[str, dict[str, object]], fields: list[str]) -> dict[str, object]:
+    row: dict[str, object] = {"timestamp": timestamp}
+    for field in fields:
+        item = values.get(field)
+        row[field] = "" if item is None else item.get("decoded", "")
+    return row
 
 
 async def cmd_scan(args: argparse.Namespace) -> None:
@@ -352,6 +439,182 @@ async def cmd_write_setting(args: argparse.Namespace) -> None:
         print(f"Write verified: {register.name} = {_display_value(result['readback_decoded'], register.unit)}")
 
 
+async def cmd_history(args: argparse.Namespace) -> None:
+    if not args.force_hex:
+        service_map = await ble.dump_services(args.address, args.timeout)
+        if LEGACY_SMARTSOLAR_SERVICE_UUID in service_map:
+            output = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_history(duration=args.duration)
+            rows = _value_rows(output)
+            if args.csv:
+                _write_dict_csv(args.csv, rows)
+            if args.json:
+                _print_json(output)
+            elif not args.csv:
+                print(_format_settings(output))
+            else:
+                print(f"Wrote {len(rows)} history row(s) to {args.csv}")
+            return
+
+    candidates = ["yield_today", "max_power_today"]
+    output = {}
+    async with make_transport(args.address, VictronBleUuids(args.service_uuid, args.rx_uuid, args.tx_uuid), args.timeout) as transport:
+        async with HexSession(transport, timeout=args.hex_timeout, retries=args.retries) as session:
+            for name in candidates:
+                register = by_name_or_id(name)
+                try:
+                    response = await session.get_register(register.id)
+                    output[name] = {
+                        "register": f"0x{register.id:04X}",
+                        "raw": response.value.hex(),
+                        "decoded": decode_value(register, response.value),
+                        "unit": register.unit,
+                    }
+                except Exception as exc:
+                    output[name] = {"error": str(exc)}
+    rows = _value_rows({key: value for key, value in output.items() if "error" not in value})
+    if args.csv:
+        _write_dict_csv(args.csv, rows)
+    if args.json:
+        _print_json(output)
+    elif not args.csv:
+        print(_format_settings(output))
+    else:
+        print(f"Wrote {len(rows)} history row(s) to {args.csv}")
+
+
+async def cmd_trends(args: argparse.Namespace) -> None:
+    fields = [field.strip() for field in args.fields.split(",") if field.strip()]
+    samples = []
+    use_legacy = False
+    if not args.force_hex:
+        service_map = await ble.dump_services(args.address, args.timeout)
+        use_legacy = LEGACY_SMARTSOLAR_SERVICE_UUID in service_map
+    for index in range(args.samples):
+        timestamp = datetime.now(timezone.utc).isoformat()
+        if use_legacy:
+            values = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_status(duration=args.sample_duration)
+            samples.append(_flatten_status(timestamp, values, fields))
+            if index + 1 < args.samples:
+                await asyncio.sleep(args.interval)
+            continue
+
+        values = {}
+        async with make_transport(args.address, VictronBleUuids(args.service_uuid, args.rx_uuid, args.tx_uuid), args.timeout) as transport:
+            async with HexSession(transport, timeout=args.hex_timeout, retries=args.retries) as session:
+                for name in fields:
+                    register = by_name_or_id(name)
+                    try:
+                        response = await session.get_register(register.id)
+                        values[name] = {"decoded": decode_value(register, response.value), "unit": register.unit}
+                    except Exception:
+                        values[name] = {"decoded": "", "unit": None}
+        samples.append(_flatten_status(timestamp, values, fields))
+        if index + 1 < args.samples:
+            await asyncio.sleep(args.interval)
+
+    if args.csv:
+        _write_dict_csv(args.csv, samples)
+    if args.json:
+        _print_json(samples)
+    elif not args.csv:
+        print(_format_samples(samples))
+    else:
+        print(f"Wrote {len(samples)} trend sample(s) to {args.csv}")
+
+
+async def cmd_stored_trends(args: argparse.Namespace) -> None:
+    if args.force_hex:
+        _die("stored-trends is currently implemented for the legacy SmartSolar BLE GATT service only")
+
+    if args.trend is None:
+        client = LegacySmartSolarClient(args.address, timeout=args.timeout)
+        metadata = await client.read_stored_trends_metadata(duration=args.duration)
+        if args.csv:
+            rows = []
+            for trend in metadata.get("trends", []):
+                for interval in trend.get("intervals", []):
+                    rows.append(
+                        {
+                            "trend": trend.get("index"),
+                            "vreg": trend.get("vreg"),
+                            "name": trend.get("name"),
+                            "interval_index": interval.get("index"),
+                            "samples": interval.get("samples"),
+                            "interval_seconds": interval.get("interval_seconds"),
+                            "time_ref": interval.get("time_ref"),
+                        }
+                    )
+            _write_dict_csv(args.csv, rows)
+        if args.json:
+            _print_json(metadata)
+        elif not args.csv:
+            print(_format_stored_trends(metadata))
+        else:
+            print(f"Wrote stored trend metadata to {args.csv}")
+        return
+
+    if args.interval_index is None:
+        _die("--interval is required when --trend is used")
+    if not 0 <= args.trend <= 7 or not 0 <= args.interval_index <= 7:
+        _die("--trend and --interval must be from 0 to 7")
+    if args.pages < 1:
+        _die("--pages must be at least 1")
+
+    try:
+        trend_result = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_stored_trend_pages(
+            args.trend,
+            args.interval_index,
+            args.time_ref,
+            args.pages,
+            metadata_duration=args.duration,
+            page_timeout=args.page_timeout,
+        )
+    except ValueError as exc:
+        _die(str(exc))
+
+    metadata = trend_result["metadata"]
+    trend = _find_trend(metadata, args.trend)
+    if trend is None:
+        _die(f"trend {args.trend} was not reported by the device")
+    interval_info = _find_interval(trend, args.interval_index)
+    if interval_info is None:
+        _die(f"interval {args.interval_index} was not reported for trend {args.trend}")
+
+    replies = trend_result["replies"]
+    samples = []
+    for reply in replies:
+        reply_time_ref = int(reply.get("time_ref") or trend_result["time_ref"])
+        if not reply.get("data_raw") or reply.get("interval_seconds") is None:
+            continue
+        vreg_text = trend.get("vreg")
+        vreg_id = int(str(vreg_text), 16) if vreg_text else None
+        page_samples = decode_trend_samples(
+            bytes.fromhex(str(reply["data_raw"])),
+            vreg_id,
+            reply_time_ref,
+            int(reply.get("interval_seconds") or interval_info.get("interval_seconds") or 0),
+        )
+        samples.extend(page_samples)
+    result = {
+        "metadata": metadata,
+        "request": {"trend": args.trend, "interval_index": args.interval_index, "time_ref": trend_result["time_ref"], "pages": args.pages},
+        "replies": replies,
+        "reply": replies[-1] if replies else {},
+        "samples": samples,
+    }
+    last_reply = replies[-1] if replies else {}
+    if args.csv:
+        _write_dict_csv(args.csv, samples or [last_reply])
+    if args.json:
+        _print_json(result)
+    elif samples and not args.csv:
+        print(_format_samples(samples))
+    elif not args.csv:
+        print(_format_samples([last_reply]))
+    else:
+        print(f"Wrote {len(samples) if samples else 1} stored trend row(s) to {args.csv}")
+
+
 async def cmd_status(args: argparse.Namespace) -> None:
     if not args.force_hex:
         service_map = await ble.dump_services(args.address, args.timeout)
@@ -447,6 +710,42 @@ def build_parser() -> argparse.ArgumentParser:
     read_all.add_argument("--json", action="store_true", help="output full settings as JSON")
     read_all.set_defaults(func=cmd_read_settings)
 
+    history = sub.add_parser("history")
+    _add_session_args(history)
+    history.add_argument("address")
+    history.add_argument("--duration", type=float, default=3.0, help="seconds to wait for legacy SmartSolar history replies")
+    history.add_argument("--force-hex", action="store_true", help="force VE.Direct HEX tunnel instead of auto-detecting legacy GATT")
+    history.add_argument("--json", action="store_true", help="output history values as JSON")
+    history.add_argument("--csv", help="write history rows to CSV")
+    history.set_defaults(func=cmd_history)
+
+    trends = sub.add_parser("trends")
+    _add_session_args(trends)
+    trends.add_argument("address")
+    trends.add_argument("--fields", default="panel_power,panel_voltage,charger_voltage,charger_current,battery_current", help="comma-separated status fields to sample")
+    trends.add_argument("--samples", type=int, default=10, help="number of samples to collect")
+    trends.add_argument("--interval", type=float, default=10.0, help="seconds between samples")
+    trends.add_argument("--sample-duration", type=float, default=2.0, help="seconds to collect each legacy SmartSolar sample")
+    trends.add_argument("--force-hex", action="store_true", help="force VE.Direct HEX tunnel instead of auto-detecting legacy GATT")
+    trends.add_argument("--json", action="store_true", help="output trend samples as JSON")
+    trends.add_argument("--csv", help="write trend samples to CSV")
+    trends.set_defaults(func=cmd_trends)
+
+    stored_trends = sub.add_parser("stored-trends")
+    _add_session_args(stored_trends)
+    stored_trends.add_argument("address")
+    stored_trends.add_argument("--duration", type=float, default=4.0, help="seconds to wait for stored-trend replies")
+    stored_trends.add_argument("--trend", type=int, help="stored trend index to request, 0-7")
+    stored_trends.add_argument("--interval", dest="interval_index", type=int, help="stored interval index to request, 0-7")
+    stored_trends.add_argument("--subtrend", dest="interval_index", type=int, help=argparse.SUPPRESS)
+    stored_trends.add_argument("--time-ref", type=lambda value: int(value, 0), help="override requested time reference")
+    stored_trends.add_argument("--pages", type=int, default=1, help="number of stored trend pages to request")
+    stored_trends.add_argument("--page-timeout", type=float, default=1.5, help="seconds to wait for each stored trend page reply")
+    stored_trends.add_argument("--force-hex", action="store_true", help=argparse.SUPPRESS)
+    stored_trends.add_argument("--json", action="store_true", help="output stored trend metadata/data as JSON")
+    stored_trends.add_argument("--csv", help="write stored trend metadata or samples to CSV")
+    stored_trends.set_defaults(func=cmd_stored_trends)
+
     read_one = sub.add_parser("read-setting")
     _add_session_args(read_one)
     read_one.add_argument("address")
@@ -473,6 +772,20 @@ def _add_session_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tx-uuid", default="00001532-1212-efde-1523-785feabcd123")
     parser.add_argument("--hex-timeout", type=float, default=3.0)
     parser.add_argument("--retries", type=int, default=1)
+
+
+def _find_trend(metadata: dict[str, object], trend_index: int) -> dict[str, object] | None:
+    for trend in metadata.get("trends", []):
+        if isinstance(trend, dict) and trend.get("index") == trend_index:
+            return trend
+    return None
+
+
+def _find_interval(trend: dict[str, object], interval_index: int) -> dict[str, object] | None:
+    for interval in trend.get("intervals", []):
+        if isinstance(interval, dict) and interval.get("index") == interval_index:
+            return interval
+    return None
 
 
 def main(argv: list[str] | None = None) -> None:
