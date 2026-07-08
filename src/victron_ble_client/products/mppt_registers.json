@@ -1,0 +1,209 @@
+{
+  "source": {
+    "public_protocol": "https://www.victronenergy.com/upload/documents/BlueSolar-HEX-protocol.pdf",
+    "apk": "VictronConnect-v6.34.apk",
+    "notes": "Seeded from the public MPPT HEX protocol table. scripts/extract_apk_metadata.py records native-library vreg/UUID candidates for review."
+  },
+  "registers": [
+    {
+      "id": "0x0100",
+      "name": "product_id",
+      "description": "Product Id",
+      "type": "un32",
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0x010A",
+      "name": "serial_number",
+      "description": "Serial number",
+      "type": "string",
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0x010B",
+      "name": "model_name",
+      "description": "Model name",
+      "type": "string",
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0x0200",
+      "name": "device_mode",
+      "description": "Device mode",
+      "type": "un8",
+      "writable": true,
+      "minimum": 0,
+      "maximum": 4,
+      "enum": {
+        "0": "Charger off",
+        "1": "Charger on",
+        "4": "Charger off"
+      },
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0x0201",
+      "name": "device_state",
+      "description": "Device state",
+      "type": "un8",
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0x0202",
+      "name": "remote_control_used",
+      "description": "Remote control used",
+      "type": "un32",
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDEF",
+      "name": "battery_voltage_setting",
+      "description": "Operational battery voltage setting",
+      "type": "un8",
+      "unit": "V",
+      "writable": true,
+      "minimum": 0,
+      "maximum": 48,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDF0",
+      "name": "charge_current_limit",
+      "description": "Charge current limit",
+      "type": "un16",
+      "unit": "0.1 A",
+      "scale": 0.1,
+      "writable": true,
+      "minimum": 0,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDF7",
+      "name": "absorption_voltage",
+      "description": "Absorption voltage",
+      "type": "un16",
+      "unit": "0.01 V",
+      "scale": 0.01,
+      "writable": true,
+      "minimum": 0,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDF6",
+      "name": "float_voltage",
+      "description": "Float voltage",
+      "type": "un16",
+      "unit": "0.01 V",
+      "scale": 0.01,
+      "writable": true,
+      "minimum": 0,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDF4",
+      "name": "equalisation_voltage",
+      "description": "Equalisation voltage",
+      "type": "un16",
+      "unit": "0.01 V",
+      "scale": 0.01,
+      "writable": true,
+      "minimum": 0,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDDA",
+      "name": "charger_error_code",
+      "description": "Charger error code",
+      "type": "un8",
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDD7",
+      "name": "charger_current",
+      "description": "Charger output current",
+      "type": "un16",
+      "unit": "A",
+      "scale": 0.1,
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDD5",
+      "name": "charger_voltage",
+      "description": "Charger/battery terminal voltage",
+      "type": "un16",
+      "unit": "V",
+      "scale": 0.01,
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDD3",
+      "name": "yield_today",
+      "description": "Yield today",
+      "type": "un16",
+      "unit": "kWh",
+      "scale": 0.01,
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDD2",
+      "name": "max_power_today",
+      "description": "Maximum power today",
+      "type": "un16",
+      "unit": "W",
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDBC",
+      "name": "panel_power",
+      "description": "Solar panel power",
+      "type": "un32",
+      "unit": "W",
+      "scale": 0.01,
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDBB",
+      "name": "panel_voltage",
+      "description": "Solar panel voltage",
+      "type": "un16",
+      "unit": "V",
+      "scale": 0.01,
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDBD",
+      "name": "panel_current",
+      "description": "Solar panel current",
+      "type": "un16",
+      "unit": "A",
+      "scale": 0.1,
+      "writable": false,
+      "source": "public-mppt-hex"
+    },
+    {
+      "id": "0xEDB3",
+      "name": "tracker_mode",
+      "description": "Tracker mode",
+      "type": "un8",
+      "writable": false,
+      "enum": {
+        "0": "Off",
+        "1": "Voltage/current limited",
+        "2": "MPP tracker"
+      },
+      "source": "public-mppt-hex"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "victron-ble-client"
+version = "0.1.0"
+description = "Linux Bluetooth CLI and library for Victron SmartSolar BLE/VE.Direct access"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Local" }]
+dependencies = [
+  "bleak>=0.22",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+]
+
+[project.scripts]
+victron-ble = "victron_ble_client.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/victron_ble_client"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
