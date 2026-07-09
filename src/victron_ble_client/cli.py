@@ -11,8 +11,7 @@ from typing import NoReturn
 
 from . import ble
 from .codec import decode_value, encode_value
-from .legacy_smartsolar import SERVICE_UUID as LEGACY_SMARTSOLAR_SERVICE_UUID
-from .legacy_smartsolar import LegacySmartSolarClient
+from .legacy_smartsolar import LegacyServiceNotFound, LegacySmartSolarClient
 from .legacy_smartsolar import decode_trend_samples
 from .products import by_name_or_id, load_registers
 from .state import DeviceRecord, DeviceStore
@@ -318,9 +317,11 @@ async def cmd_read_setting(args: argparse.Namespace) -> None:
 
 async def cmd_read_settings(args: argparse.Namespace) -> None:
     if not args.force_hex:
-        service_map = await ble.dump_services(args.address, args.timeout)
-        if LEGACY_SMARTSOLAR_SERVICE_UUID in service_map:
+        try:
             output = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_settings(duration=args.duration)
+        except LegacyServiceNotFound:
+            pass
+        else:
             if args.json:
                 _print_json(output)
             else:
@@ -359,9 +360,12 @@ async def cmd_write_setting(args: argparse.Namespace) -> None:
     target = encode_value(register, args.value)
 
     if not args.force_hex:
-        service_map = await ble.dump_services(args.address, args.timeout)
-        if LEGACY_SMARTSOLAR_SERVICE_UUID in service_map:
-            before = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_register(register.id, duration=args.duration)
+        client = LegacySmartSolarClient(args.address, timeout=args.timeout)
+        try:
+            before = await client.read_register(register.id, duration=args.duration)
+        except LegacyServiceNotFound:
+            pass
+        else:
             if before is None:
                 _die(f"could not read current value for {register.name} (0x{register.id:04X}); refusing to write")
             current_decoded = before["decoded"]
@@ -386,9 +390,7 @@ async def cmd_write_setting(args: argparse.Namespace) -> None:
             elif args.non_interactive and not args.yes:
                 _die("--non-interactive requires --yes for writes")
 
-            client = LegacySmartSolarClient(args.address, timeout=args.timeout)
-            await client.write_register(register.id, target, duration=0.75)
-            after = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_register(register.id, duration=args.duration)
+            after = await client.write_register(register.id, target, duration=args.duration)
             if after is None:
                 _die(f"write sent, but readback for {register.name} (0x{register.id:04X}) was not received")
             if after["raw"].lower() != target.hex():
@@ -441,9 +443,11 @@ async def cmd_write_setting(args: argparse.Namespace) -> None:
 
 async def cmd_history(args: argparse.Namespace) -> None:
     if not args.force_hex:
-        service_map = await ble.dump_services(args.address, args.timeout)
-        if LEGACY_SMARTSOLAR_SERVICE_UUID in service_map:
+        try:
             output = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_history(duration=args.duration)
+        except LegacyServiceNotFound:
+            pass
+        else:
             rows = _value_rows(output)
             if args.csv:
                 _write_dict_csv(args.csv, rows)
@@ -482,22 +486,43 @@ async def cmd_history(args: argparse.Namespace) -> None:
         print(f"Wrote {len(rows)} history row(s) to {args.csv}")
 
 
+async def _legacy_trend_samples(args: argparse.Namespace, fields: list[str]) -> list[dict[str, object]]:
+    client = LegacySmartSolarClient(args.address, timeout=args.timeout)
+    samples: list[dict[str, object]] = []
+    while len(samples) < args.samples:
+        collected_before = len(samples)
+        try:
+            async with client.status_stream():
+                while len(samples) < args.samples:
+                    timestamp = datetime.now(timezone.utc).isoformat()
+                    values = await client.sample_status(args.sample_duration)
+                    samples.append(_flatten_status(timestamp, values, fields))
+                    if len(samples) < args.samples:
+                        await asyncio.sleep(args.interval)
+        except LegacyServiceNotFound:
+            raise
+        except Exception:
+            # Connection dropped mid-run; reconnect and continue, but give up
+            # if a whole session produced no samples.
+            if len(samples) == collected_before:
+                raise
+    return samples
+
+
 async def cmd_trends(args: argparse.Namespace) -> None:
     fields = [field.strip() for field in args.fields.split(",") if field.strip()]
-    samples = []
-    use_legacy = False
     if not args.force_hex:
-        service_map = await ble.dump_services(args.address, args.timeout)
-        use_legacy = LEGACY_SMARTSOLAR_SERVICE_UUID in service_map
+        try:
+            samples = await _legacy_trend_samples(args, fields)
+        except LegacyServiceNotFound:
+            pass
+        else:
+            _output_trend_samples(args, samples)
+            return
+
+    samples = []
     for index in range(args.samples):
         timestamp = datetime.now(timezone.utc).isoformat()
-        if use_legacy:
-            values = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_status(duration=args.sample_duration)
-            samples.append(_flatten_status(timestamp, values, fields))
-            if index + 1 < args.samples:
-                await asyncio.sleep(args.interval)
-            continue
-
         values = {}
         async with make_transport(args.address, VictronBleUuids(args.service_uuid, args.rx_uuid, args.tx_uuid), args.timeout) as transport:
             async with HexSession(transport, timeout=args.hex_timeout, retries=args.retries) as session:
@@ -512,6 +537,10 @@ async def cmd_trends(args: argparse.Namespace) -> None:
         if index + 1 < args.samples:
             await asyncio.sleep(args.interval)
 
+    _output_trend_samples(args, samples)
+
+
+def _output_trend_samples(args: argparse.Namespace, samples: list[dict[str, object]]) -> None:
     if args.csv:
         _write_dict_csv(args.csv, samples)
     if args.json:
@@ -617,9 +646,11 @@ async def cmd_stored_trends(args: argparse.Namespace) -> None:
 
 async def cmd_status(args: argparse.Namespace) -> None:
     if not args.force_hex:
-        service_map = await ble.dump_services(args.address, args.timeout)
-        if LEGACY_SMARTSOLAR_SERVICE_UUID in service_map:
+        try:
             output = await LegacySmartSolarClient(args.address, timeout=args.timeout).read_status(duration=args.duration)
+        except LegacyServiceNotFound:
+            pass
+        else:
             if args.json:
                 _print_json(output)
             else:

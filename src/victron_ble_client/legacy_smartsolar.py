@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
 
 
+class LegacyServiceNotFound(RuntimeError):
+    """The connected device does not expose the legacy SmartSolar GATT service."""
+
+
 SERVICE_UUID = "306b0001-b081-4037-83dc-e59fcc3cdfd0"
 CONTROL_UUID = "306b0002-b081-4037-83dc-e59fcc3cdfd0"
 SINGLE_UUID = "306b0003-b081-4037-83dc-e59fcc3cdfd0"
@@ -47,6 +51,15 @@ SETTINGS_SEQUENCE = [
     (SINGLE_UUID, "8119ed9805038119edd905038119100a"),
     (CONTROL_UUID, "f941"),
 ]
+
+STATUS_NAMES = {
+    "battery_current",
+    "charger_current",
+    "charger_voltage",
+    "device_mode",
+    "panel_power",
+    "panel_voltage",
+}
 
 SETTING_NAMES = {
     "adaptive_mode",
@@ -144,6 +157,12 @@ REGISTER_MAP = {
     0xEDFF: LegacyValue("batterysafe_mode", None, 1),
 }
 
+STATUS_REGISTER_IDS = {
+    register_id
+    for register_id, spec in REGISTER_MAP.items()
+    if spec.name in STATUS_NAMES
+}
+
 SETTING_REGISTER_IDS = {
     register_id
     for register_id, spec in REGISTER_MAP.items()
@@ -228,25 +247,47 @@ class LegacySmartSolarClient:
             raise RuntimeError("bleak is required for BLE operations; install with `pip install bleak`") from exc
         self.address = address
         self.client = BleakClient(address, timeout=timeout)
+        self.write_gap = 0.03
         self.values: dict[str, dict[str, Any]] = {}
         self.register_values: dict[int, dict[str, Any]] = {}
         self.raw_notifications: list[str] = []
         self._register_events: dict[int, asyncio.Event] = {}
 
     async def read_status(self, duration: float = 8.0) -> dict[str, dict[str, Any]]:
-        return await self._read_sequence(INIT_SEQUENCE, duration)
+        sequence = [(uuid, bytes.fromhex(payload)) for uuid, payload in INIT_SEQUENCE]
+        async with self._session():
+            await self._write_sequence(sequence)
+            await self._request_and_collect(STATUS_REGISTER_IDS, duration)
+        return dict(sorted(self.values.items()))
+
+    @asynccontextmanager
+    async def status_stream(self) -> AsyncIterator["LegacySmartSolarClient"]:
+        """Keep one connection open and pull repeated status samples with sample_status()."""
+        async with self._session():
+            await self._write_sequence([(uuid, bytes.fromhex(payload)) for uuid, payload in INIT_SEQUENCE])
+            yield self
+
+    async def sample_status(self, duration: float = 8.0) -> dict[str, dict[str, Any]]:
+        self.values = {}
+        self.register_values = {}
+        self._register_events = {}
+        await self.client.write_gatt_char(CONTROL_UUID, bytes.fromhex("f941"), response=False)
+        await self._request_and_collect(STATUS_REGISTER_IDS, duration)
+        return dict(sorted(self.values.items()))
 
     async def read_settings(self, duration: float = 5.0) -> dict[str, dict[str, Any]]:
         sequence = [(uuid, bytes.fromhex(payload)) for uuid, payload in SETTINGS_SEQUENCE]
-        sequence.extend((SINGLE_UUID, make_legacy_read_frame(register_id)) for register_id in sorted(SETTING_REGISTER_IDS))
-        values = await self._run_session(sequence, duration)
-        return {name: item for name, item in values.items() if name in SETTING_NAMES}
+        async with self._session():
+            await self._write_sequence(sequence)
+            await self._request_and_collect(SETTING_REGISTER_IDS, duration)
+        return {name: item for name, item in sorted(self.values.items()) if name in SETTING_NAMES}
 
     async def read_history(self, duration: float = 3.0) -> dict[str, dict[str, Any]]:
         sequence = [(uuid, bytes.fromhex(payload)) for uuid, payload in SESSION_HANDSHAKE]
-        sequence.extend((SINGLE_UUID, make_legacy_read_frame(register_id)) for register_id in sorted(HISTORY_REGISTER_IDS))
-        values = await self._run_session(sequence, duration)
-        return {name: item for name, item in values.items() if name in HISTORY_NAMES}
+        async with self._session():
+            await self._write_sequence(sequence)
+            await self._request_and_collect(HISTORY_REGISTER_IDS, duration)
+        return {name: item for name, item in sorted(self.values.items()) if name in HISTORY_NAMES}
 
     async def read_stored_trends_metadata(self, duration: float = 4.0) -> dict[str, Any]:
         sequence = [(uuid, bytes.fromhex(payload)) for uuid, payload in SESSION_HANDSHAKE]
@@ -266,7 +307,7 @@ class LegacySmartSolarClient:
         payload = make_trend_push_data_request(trend_index, time_ref)
         sequence = [(uuid, bytes.fromhex(payload_hex)) for uuid, payload_hex in SESSION_HANDSHAKE]
         sequence.append((SINGLE_UUID, make_legacy_write_frame(TREND_PUSH_DATA, payload)))
-        await self._run_session(sequence, duration)
+        await self._run_session(sequence, duration, expected={TREND_PUSH_DATA})
         raw = self.register_values.get(TREND_PUSH_DATA)
         return decode_trend_push_reply(
             bytes.fromhex(str(raw["raw"])) if raw else b"",
@@ -328,25 +369,64 @@ class LegacySmartSolarClient:
 
     async def read_register(self, register_id: int, duration: float = 2.0) -> dict[str, Any] | None:
         sequence = [(uuid, bytes.fromhex(payload)) for uuid, payload in SESSION_HANDSHAKE]
-        sequence.append((SINGLE_UUID, make_legacy_read_frame(register_id)))
-        values = await self._run_session(sequence, duration)
-        return find_value_by_register(values, register_id)
-
-    async def write_register(self, register_id: int, raw_value: bytes, duration: float = 2.0) -> dict[str, Any] | None:
-        sequence = [(uuid, bytes.fromhex(payload)) for uuid, payload in SESSION_HANDSHAKE]
-        sequence.append((SINGLE_UUID, make_legacy_write_frame(register_id, raw_value)))
-        values = await self._run_session(sequence, duration)
-        return find_value_by_register(values, register_id)
-
-    async def _read_sequence(self, sequence: list[tuple[str, str]], duration: float) -> dict[str, dict[str, Any]]:
-        sequence_bytes = [(uuid, bytes.fromhex(hex_payload)) for uuid, hex_payload in sequence]
-        return await self._run_session(sequence_bytes, duration)
-
-    async def _run_session(self, sequence: list[tuple[str, bytes]], duration: float) -> dict[str, dict[str, Any]]:
         async with self._session():
             await self._write_sequence(sequence)
-            await asyncio.sleep(duration)
+            await self._request_and_collect({register_id}, duration)
+        return find_value_by_register(dict(self.values), register_id)
+
+    async def write_register(self, register_id: int, raw_value: bytes, duration: float = 2.0) -> dict[str, Any] | None:
+        # Write, then read the register back in the same session so callers get
+        # the device's post-write value without paying for another connection.
+        sequence = [(uuid, bytes.fromhex(payload)) for uuid, payload in SESSION_HANDSHAKE]
+        sequence.append((SINGLE_UUID, make_legacy_write_frame(register_id, raw_value)))
+        async with self._session():
+            await self._write_sequence(sequence)
+            await self._request_and_collect({register_id}, duration)
+        return find_value_by_register(dict(self.values), register_id)
+
+    async def _run_session(
+        self,
+        sequence: list[tuple[str, bytes]],
+        duration: float,
+        expected: set[int] | frozenset[int] = frozenset(),
+    ) -> dict[str, dict[str, Any]]:
+        async with self._session():
+            await self._write_sequence(sequence)
+            await self._collect(duration, expected=expected)
         return dict(sorted(self.values.items()))
+
+    async def _request_and_collect(self, register_ids: set[int], duration: float, retries: int = 2) -> None:
+        """Send read frames for the registers and wait for replies, re-requesting
+        any that go unanswered. The device drops read requests when several arrive
+        back to back, so a couple of quick retries beat one long wait."""
+        expected = set(register_ids)
+        per_attempt = max(0.5, duration / (retries + 1))
+        for _attempt in range(retries + 1):
+            missing = expected - self.register_values.keys()
+            if not missing:
+                break
+            await self._write_sequence(
+                [(SINGLE_UUID, make_legacy_read_frame(register_id)) for register_id in sorted(missing)]
+            )
+            await self._collect(per_attempt, expected=expected)
+
+    async def _collect(
+        self,
+        duration: float,
+        expected: set[int] | frozenset[int] = frozenset(),
+    ) -> None:
+        """Wait for notifications, returning early once every expected register
+        has been seen. `duration` is the hard cap and matches the old
+        fixed-sleep behaviour."""
+        if not expected:
+            await asyncio.sleep(duration)
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + duration
+        while loop.time() < deadline:
+            if expected <= self.register_values.keys():
+                break
+            await asyncio.sleep(0.05)
 
     @asynccontextmanager
     async def _session(self) -> AsyncIterator[None]:
@@ -355,16 +435,23 @@ class LegacySmartSolarClient:
         self.raw_notifications = []
         self._register_events = {}
         async with self.client:
+            if not self._has_legacy_service():
+                raise LegacyServiceNotFound(
+                    f"{self.address} does not expose the legacy SmartSolar service {SERVICE_UUID}"
+                )
             await self._subscribe(SINGLE_UUID, self._handle_notification)
             await self._subscribe(BULK_UUID, self._handle_notification)
             await self._subscribe(CONTROL_UUID, lambda _data: None)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.1)
             yield
+
+    def _has_legacy_service(self) -> bool:
+        return any(str(service.uuid).lower() == SERVICE_UUID for service in self.client.services)
 
     async def _write_sequence(self, sequence: list[tuple[str, bytes]]) -> None:
         for uuid, payload in sequence:
             await self.client.write_gatt_char(uuid, payload, response=False)
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(self.write_gap)
 
     async def _wait_for_register(self, register_id: int, timeout: float) -> dict[str, Any] | None:
         if register_id in self.register_values:
